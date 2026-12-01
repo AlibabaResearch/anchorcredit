@@ -1,0 +1,561 @@
+diff --git a/roll/datasets/vlm_dataset_utils.py b/roll/datasets/vlm_dataset_utils.py
+index bafd5ee..4f501cc 100644
+--- a/roll/datasets/vlm_dataset_utils.py
++++ b/roll/datasets/vlm_dataset_utils.py
+@@ -16,10 +16,12 @@ from roll.utils.import_utils import safe_import_class
+ logger = get_logger()
+ 
+ 
+-def create_pipeline_data_kwargs(data_args, tokenizer, processor, is_val=False):
++def create_pipeline_data_kwargs(data_args, tokenizer, processor, is_val=False, *, preserve_sample_id=False):
+     data_kwargs_getter = getattr(data_args, "custom_data_kwargs_func")
+     if data_kwargs_getter is None:
+-        data_kwargs_getter = get_vlm_data_kwargs
++        return get_vlm_data_kwargs(
++            data_args, tokenizer, processor, is_val=is_val, preserve_sample_id=preserve_sample_id
++        )
+     elif isinstance(data_kwargs_getter, str):
+         data_kwargs_getter = safe_import_class(data_kwargs_getter)
+     return data_kwargs_getter(data_args, tokenizer, processor, is_val=is_val)
+@@ -143,10 +145,13 @@ def encode_function(
+     return encodings
+ 
+ 
+-def get_vlm_dataset(data_args, encode_function, processor, get_eval=False):
++def get_vlm_dataset(data_args, encode_function, processor, get_eval=False, *, preserve_sample_id=False):
+     cache_path = getattr(data_args, "cache_path", None)
+     if cache_path:
+-        cache_path = os.path.join(cache_path, "val" if get_eval else "train")
++        split = "val" if get_eval else "train"
++        if preserve_sample_id:
++            split += "_with_sample_id"
++        cache_path = os.path.join(cache_path, split)
+     if cache_path and os.path.exists(cache_path):
+         dataset = load_from_disk(cache_path)
+         return dataset
+@@ -164,6 +169,8 @@ def get_vlm_dataset(data_args, encode_function, processor, get_eval=False):
+             "image_flag": datasets.Value("bool"),
+         }
+     )
++    if preserve_sample_id and "sample_id" in dataset.features:
++        features["sample_id"] = dataset.features["sample_id"]
+     remove_columns = list(dataset.features.keys() - features.keys())
+     # suit to both VLM-RL/Ocean-R1 and MiniMax-AI/One-RL-to-See-Them-All data
+     prompt_getter = lambda data: data["prompt"]
+@@ -191,8 +198,10 @@ def get_vlm_dataset(data_args, encode_function, processor, get_eval=False):
+     return dataset
+ 
+ 
+-def get_vlm_data_kwargs(data_args, tokenizer, processor, is_val=False):
+-    dataset = get_vlm_dataset(data_args, encode_function, processor, get_eval=is_val)
++def get_vlm_data_kwargs(data_args, tokenizer, processor, is_val=False, *, preserve_sample_id=False):
++    dataset = get_vlm_dataset(
++        data_args, encode_function, processor, get_eval=is_val, preserve_sample_id=preserve_sample_id
++    )
+     collect_fn_kwargs = dict(
+         extra_unpadded_keys=["reward_model", "tag"],
+         prompt_key="prompt",
+diff --git a/roll/pipeline/rlvr/anchorcredit_integration.py b/roll/pipeline/rlvr/anchorcredit_integration.py
+new file mode 100644
+index 0000000..9e2e644
+--- /dev/null
++++ b/roll/pipeline/rlvr/anchorcredit_integration.py
+@@ -0,0 +1,157 @@
++"""Optional driver-side AnchorCredit integration for the ROLL VLM pipeline."""
++
++from collections.abc import Mapping
++import math
++
++import torch
++
++from anchorcredit.advantages import component_advantages, finalize_credit
++
++from roll.distributed.scheduler.protocol import DataProto, pad_dataproto_to_divisor
++
++
++ACTOR_WORKER = "roll.pipeline.rlvr.anchorcredit_worker.AnchorCreditActorWorker"
++DEFAULT_ACTOR_WORKER = "roll.pipeline.rlvr.actor_worker.ActorWorker"
++
++
++def configured_components(config):
++    """Validate the list of reward-to-output-field mappings."""
++    components = []
++    labels, fields = set(), set()
++    if len(config.anchorcredit_components) < 2:
++        raise ValueError("anchorcredit_components must define at least two reward components")
++    for component in config.anchorcredit_components:
++        if not isinstance(component, Mapping):
++            raise ValueError("Each anchorcredit_components entry must be a mapping")
++        label = component.get("label")
++        reward_keys = component.get("reward_keys")
++        json_fields = component.get("json_fields")
++        if not isinstance(label, str) or not label or label in labels:
++            raise ValueError("AnchorCredit component labels must be nonempty and unique")
++        for name, values in (("reward_keys", reward_keys), ("json_fields", json_fields)):
++            if not isinstance(values, (tuple, list)) or not values or any(
++                not isinstance(value, str) or not value for value in values
++            ) or len(set(values)) != len(values):
++                raise ValueError(f"AnchorCredit component {label!r} needs unique nonempty {name}")
++        if "response_level_rewards" in reward_keys:
++            raise ValueError("Use distinct component reward columns, not the total response reward")
++        if fields.intersection(json_fields):
++            raise ValueError("Each JSON field must belong to a single AnchorCredit component")
++        labels.add(label)
++        fields.update(json_fields)
++        components.append((label, reward_keys, json_fields))
++    return components
++
++
++def configure_actor(config):
++    """Select the opt-in actor before the VLM pipeline creates its clusters."""
++    configured_components(config)
++    if config.adv_estimator != "grpo" or config.importance_sampling != "token":
++        raise ValueError("AnchorCredit requires adv_estimator=grpo and importance_sampling=token")
++    if config.gamma != 1 or config.lambd != 1 or config.whiten_rewards or config.add_token_level_kl:
++        raise ValueError("AnchorCredit requires gamma=lambd=1, whiten_rewards=false and add_token_level_kl=false")
++    if not config.enable_old_logprobs_recompute:
++        raise ValueError("AnchorCredit requires enable_old_logprobs_recompute=true")
++    if config.async_pipeline or config.is_use_additional_prompts:
++        raise ValueError("AnchorCredit requires synchronous rollouts with complete prompt groups")
++    if config.use_opd or config.is_pure_opd:
++        raise ValueError("AnchorCredit requires the ordinary RLVR GRPO reward and loss path")
++    if config.num_return_sequences_in_group < 2:
++        raise ValueError("AnchorCredit requires at least two responses per prompt")
++    if config.anchorcredit_min_reasoning_tokens < 0 or not math.isfinite(config.anchorcredit_gap_threshold) or (
++        config.anchorcredit_gap_threshold < 0
++    ):
++        raise ValueError("AnchorCredit routing thresholds must be finite and nonnegative")
++    if config.advantage_clip is not None and (
++        not math.isfinite(config.advantage_clip) or config.advantage_clip <= 0
++    ):
++        raise ValueError("advantage_clip must be positive and finite when set")
++
++    actor = config.actor_train
++    if actor.strategy_args.strategy_name != "fsdp2_train" or (
++        actor.model_args.ulysses_size not in (None, 1) or actor.use_sequence_packing
++    ):
++        raise ValueError("AnchorCredit requires an FSDP2 actor, ulysses_size=1 and no sequence packing")
++    if actor.worker_cls not in (None, DEFAULT_ACTOR_WORKER, ACTOR_WORKER):
++        raise ValueError(f"AnchorCredit requires actor_train.worker_cls={ACTOR_WORKER}")
++    actor.worker_cls = ACTOR_WORKER
++
++
++def _check_prompt_groups(batch, group_size):
++    if len(batch) % group_size:
++        raise ValueError("AnchorCredit received an incomplete GRPO prompt group")
++    # The optimized scheduler uses a per-scheduler prompt ID. The opt-level-0
++    # scheduler already preserves each original prompt index.
++    key = "anchorcredit_group_id" if "anchorcredit_group_id" in batch.batch else "origin_prompt_id"
++    group_ids = batch.batch[key].reshape(-1, group_size)
++    if not torch.all(group_ids == group_ids[:, :1]):
++        raise ValueError("AnchorCredit requires each prompt's responses to be contiguous")
++
++
++def _restore_routed_credit(result, n_padded, n_real, expected_shape):
++    ids = result.batch["anchorcredit_row_id"]
++    credit = result.batch["anchorcredit_routed_credit"]
++    if ids.shape != (n_padded,) or credit.shape != (n_padded, expected_shape[1]):
++        raise ValueError("AnchorCredit actor returned an unexpected row count or token shape")
++    order = ids.argsort()
++    if not torch.equal(ids[order], torch.arange(n_padded, dtype=ids.dtype, device=ids.device)):
++        raise ValueError("AnchorCredit actor returned missing or duplicate row IDs")
++    return credit[order[:n_real].to(credit.device)]
++
++
++@torch.no_grad()
++def apply_anchorcredit(batch, actor, config):
++    """Calibrate on real rows, route on workers, then finalize on real loss tokens."""
++    group_size = config.num_return_sequences_in_group
++    _check_prompt_groups(batch, group_size)
++    components = configured_components(config)
++    loss_mask = batch.batch["final_response_mask"]
++    base = batch.batch["advantages"].float()
++    input_ids = batch.batch["input_ids"]
++    if input_ids.ndim != 2 or loss_mask.shape != (len(batch), input_ids.shape[1] - 1):
++        raise ValueError("AnchorCredit requires a [batch, sequence-1] final response mask")
++    if loss_mask.shape != base.shape or not torch.all((loss_mask == 0) | (loss_mask == 1)):
++        raise ValueError("AnchorCredit requires aligned GRPO credit and a binary final response mask")
++    if not torch.isfinite(base).all():
++        raise ValueError("AnchorCredit GRPO fallback contains a non-finite value")
++    if loss_mask.sum().item() < 2:
++        # Match the upstream skip-whitening guard on 0/1 valid loss tokens.
++        batch.batch["advantages"] = base * loss_mask
++        if config.advantage_clip is not None:
++            batch.batch["advantages"] = batch.batch["advantages"].clamp(
++                -config.advantage_clip, config.advantage_clip
++            )
++        return {"anchorcredit/skipped_small_mask": 1.0}
++
++    reward_keys = [keys for _, keys, _ in components]
++    rewards = {}
++    for key in dict.fromkeys(key for keys in reward_keys for key in keys):
++        if key not in batch.batch:
++            raise ValueError(f"AnchorCredit reward worker did not return {key!r}")
++        value = batch.batch[key]
++        if value.shape != (len(batch),) or torch.isinf(value).any():
++            raise ValueError(f"AnchorCredit reward {key!r} must be a [batch] tensor without infinities")
++        rewards[key] = value.to(loss_mask.device)
++
++    # ROLL provides GRPO returns after processing the total reward. The
++    # component reward columns remain independent and untouched by that stage.
++    fallback = finalize_credit(base, loss_mask, clip=None)
++    calibrated = component_advantages(rewards, reward_keys, group_size, loss_mask)
++    prepass = batch.clone()
++    prepass.batch["anchorcredit_fallback_credit"] = fallback
++    prepass.batch["anchorcredit_component_advantages"] = calibrated
++    prepass, _ = pad_dataproto_to_divisor(prepass, actor.dp_size)
++    prepass.batch["anchorcredit_row_id"] = torch.arange(
++        len(prepass), device=prepass.batch.device
++    )
++    outputs = actor.anchorcredit_redistribute(prepass, blocking=False)
++    result = DataProto.materialize_concat(data_refs=outputs)
++    routed = _restore_routed_credit(result, len(prepass), len(batch), base.shape).to(base.device)
++    if not torch.isfinite(routed).all():
++        raise ValueError("AnchorCredit actor returned a non-finite token credit")
++    batch.batch["advantages"] = finalize_credit(routed, loss_mask, config.advantage_clip)
++    changed = (routed != fallback) & loss_mask.bool()
++    return {
++        "anchorcredit/routed_fraction": (changed.sum() / loss_mask.sum()).item(),
++        "anchorcredit/skipped_small_mask": 0.0,
++    }
+diff --git a/roll/pipeline/rlvr/anchorcredit_validation.py b/roll/pipeline/rlvr/anchorcredit_validation.py
+new file mode 100644
+index 0000000..318e630
+--- /dev/null
++++ b/roll/pipeline/rlvr/anchorcredit_validation.py
+@@ -0,0 +1,61 @@
++"""Save VLM validation predictions for the standalone AnchorCredit evaluators."""
++
++from collections.abc import Mapping
++from filecmp import cmp
++import json
++import os
++from pathlib import Path
++from tempfile import NamedTemporaryFile
++
++
++def _truth_json(value):
++    if isinstance(value, str):
++        value = json.loads(value)
++    if not isinstance(value, Mapping):
++        raise ValueError("Validation ground_truth must be a JSON object")
++    return json.dumps(dict(value), ensure_ascii=False, allow_nan=False, sort_keys=True)
++
++
++def write_validation_predictions(batch, tokenizer, output_dir, step):
++    """Write one immutable JSONL per step, allowing an identical resumed output."""
++    responses = tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
++    metadata = batch.non_tensor_batch
++    if "ground_truth" in metadata:
++        labels = metadata["ground_truth"]
++    elif "reward_model" in metadata:
++        labels = [row["ground_truth"] for row in metadata["reward_model"]]
++    else:
++        raise ValueError("Validation batch has no ground_truth")
++
++    sample_ids = metadata.get("sample_id")
++    if len(responses) != len(batch) or len(labels) != len(batch) or (
++        sample_ids is not None and len(sample_ids) != len(batch)
++    ):
++        raise ValueError("Validation predictions, labels, and sample IDs must be row-aligned")
++
++    target = Path(output_dir) / f"step-{step:06d}.jsonl"
++    target.parent.mkdir(parents=True, exist_ok=True)
++    temp_path = None
++    try:
++        with NamedTemporaryFile(
++            "w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
++        ) as stream:
++            temp_path = Path(stream.name)
++            for index, (label, response) in enumerate(zip(labels, responses)):
++                row = {"output": _truth_json(label), "inference_result": response}
++                if sample_ids is not None and sample_ids[index] is not None:
++                    row["sample_id"] = str(sample_ids[index])
++                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False))
++                stream.write("\n")
++        try:
++            os.link(temp_path, target)
++        except FileExistsError:
++            if not cmp(temp_path, target, shallow=False):
++                raise FileExistsError(
++                    f"Validation predictions differ from the existing {target}. "
++                    "Use a different anchorcredit_validation_dump_dir for a different run."
++                ) from None
++    finally:
++        if temp_path is not None:
++            temp_path.unlink()
++    return target
+diff --git a/roll/pipeline/rlvr/anchorcredit_worker.py b/roll/pipeline/rlvr/anchorcredit_worker.py
+new file mode 100644
+index 0000000..abcd439
+--- /dev/null
++++ b/roll/pipeline/rlvr/anchorcredit_worker.py
+@@ -0,0 +1,133 @@
++"""FSDP2 prepass for AnchorCredit on the current VLM actor."""
++
++from collections.abc import Mapping
++
++import torch
++
++from anchorcredit.anchors import build_attribute_anchor_mask
++from anchorcredit.attention import capture_sparse_attention_rows
++from anchorcredit.routing import route_credit
++
++from roll.distributed.scheduler.decorator import Dispatch, register
++from roll.distributed.scheduler.protocol import DataProto
++from roll.pipeline.rlvr.actor_worker import ActorWorker
++from roll.pipeline.rlvr.anchorcredit_integration import configured_components
++from roll.platforms import current_platform
++from roll.utils.context_managers import state_offload_manger
++from roll.utils.offload_states import OffloadStateType
++
++
++def _decoder_attention_modules(model):
++    decoder = getattr(getattr(model, "model", None), "language_model", None)
++    layers = getattr(decoder, "layers", ())
++    modules = [getattr(layer, "self_attn", None) for layer in layers]
++    if not modules or any(module is None for module in modules):
++        raise ValueError("AnchorCredit requires a VLM with decoder language_model.layers[*].self_attn")
++    return {id(module) for module in modules}
++
++
++def _validate_input(data):
++    input_ids = data.batch["input_ids"]
++    key_mask = data.batch["attention_mask"]
++    response_mask = data.batch["origin_response_mask"]
++    position_ids = data.batch["position_ids"]
++    if input_ids.ndim != 2 or key_mask.shape != input_ids.shape or response_mask.shape != input_ids.shape:
++        raise ValueError("AnchorCredit actor requires padded [batch, sequence] token IDs and masks")
++    if position_ids.ndim not in (2, 3) or position_ids.shape[0] != len(data) or (
++        position_ids.shape[-1] != input_ids.shape[1]
++    ):
++        raise ValueError("AnchorCredit actor received incompatible position_ids")
++    if not torch.all((key_mask == 0) | (key_mask == 1)) or not torch.all(
++        (response_mask == 0) | (response_mask == 1)
++    ):
++        raise ValueError("AnchorCredit actor expects binary attention and response masks")
++    response_mask = response_mask.bool()
++    positions = torch.arange(input_ids.shape[1], device=input_ids.device)
++    starts = response_mask.long().argmax(dim=1, keepdim=True)
++    ends = starts + response_mask.sum(dim=1, keepdim=True)
++    contiguous = (positions >= starts) & (positions < ends)
++    if not torch.equal(response_mask, contiguous) or (response_mask & ~key_mask.bool()).any():
++        raise ValueError("AnchorCredit requires a contiguous response within the attention mask")
++
++    multimodal = data.non_tensor_batch.get("multi_modal_inputs")
++    if multimodal is not None and (
++        len(multimodal) != len(data) or any(not isinstance(row, Mapping) for row in multimodal)
++    ):
++        raise ValueError("AnchorCredit requires one multi_modal_inputs mapping per response")
++
++
++class AnchorCreditActorWorker(ActorWorker):
++    @register(dispatch_mode=Dispatch.DP_MP_COMPUTE, trace=True, prefetch=True)
++    @torch.no_grad()
++    def anchorcredit_redistribute(self, data: DataProto) -> DataProto:
++        if (self.rank_info.tp_size, self.rank_info.pp_size, self.rank_info.cp_size) != (1, 1, 1):
++            raise ValueError("AnchorCredit prepass requires an unpacked FSDP2 actor without TP, PP or CP")
++        components = configured_components(self.pipeline_config)
++        microbatch_size = self.worker_config.infer_batch_size
++        if microbatch_size < 1 or len(data) < 1:
++            raise ValueError("AnchorCredit requires a nonempty rank shard and a positive infer_batch_size")
++
++        metrics = {}
++        routed = []
++        with state_offload_manger(
++            strategy=self.strategy,
++            metrics=metrics,
++            metric_infix=f"{self.cluster_name}/anchorcredit_redistribute",
++            is_offload_states=False,
++            load_kwargs={"include": [OffloadStateType.model_params]},
++        ):
++            data = data.to(current_platform.device_type)
++            _validate_input(data)
++            model = self.strategy.unwrap_model()
++            decoder_attention = _decoder_attention_modules(model)
++            for start in range(0, len(data), microbatch_size):
++                # DataProto slices tensor fields and per-response multimodal
++                # inputs together. Pass a single slice to forward_step so the
++                # capture masks match the batch actually seen by attention.
++                microbatch = data[start : start + microbatch_size]
++                microbatch.meta_info = dict(data.meta_info)
++                forward_args = dict(data.meta_info.get("forward_args", {}))
++                forward_args["use_cache"] = False
++                microbatch.meta_info.update(
++                    forward_args=forward_args,
++                    micro_batch_size=len(microbatch),
++                )
++                anchors = build_attribute_anchor_mask(
++                    microbatch.batch["input_ids"],
++                    microbatch.batch["origin_response_mask"],
++                    self.tokenizer,
++                    components,
++                )
++                with capture_sparse_attention_rows(
++                    model, anchors, microbatch.batch["attention_mask"], allowed_modules=decoder_attention
++                ) as capture:
++
++                    def forward_credit(item, logits):
++                        attention = capture.finalize()
++                        if capture.errors or attention is None or attention.layer_count != len(decoder_attention):
++                            raise RuntimeError(
++                                "Incomplete AnchorCredit decoder attention capture; "
++                                "use the tested Transformers backend and actor configuration"
++                            )
++                        credit = route_credit(
++                            item.batch["input_ids"],
++                            item.batch["origin_response_mask"],
++                            attention,
++                            self.tokenizer,
++                            components,
++                            item.batch["anchorcredit_component_advantages"],
++                            item.batch["anchorcredit_fallback_credit"],
++                            min_reasoning_tokens=self.pipeline_config.anchorcredit_min_reasoning_tokens,
++                            gap_threshold=self.pipeline_config.anchorcredit_gap_threshold,
++                        )
++                        return logits.new_zeros(()), {"anchorcredit_routed_credit": credit}
++
++                    output = self.strategy.forward_step(batch=microbatch, forward_func=forward_credit)
++                    routed.append(output["anchorcredit_routed_credit"].cpu())
++
++        return DataProto.from_dict(
++            tensors={
++                "anchorcredit_row_id": data.batch["anchorcredit_row_id"].cpu(),
++                "anchorcredit_routed_credit": torch.cat(routed, dim=0),
++            }
++        )
+diff --git a/roll/pipeline/rlvr/rlvr_config.py b/roll/pipeline/rlvr/rlvr_config.py
+index c671008..e1d6d17 100644
+--- a/roll/pipeline/rlvr/rlvr_config.py
++++ b/roll/pipeline/rlvr/rlvr_config.py
+@@ -115,6 +115,13 @@ class RLVRConfig(PPOConfig):
+         metadata={"help": "Configuration for the shared reward model cluster (InferWorker + vLLM)."}
+     )
+ 
++    # Optional current-policy attention routing for the VLM RLVR pipeline.
++    anchorcredit_enabled: bool = False
++    anchorcredit_components: List[Dict[str, Any]] = field(default_factory=list)
++    anchorcredit_min_reasoning_tokens: int = 10
++    anchorcredit_gap_threshold: float = 0.5
++    anchorcredit_validation_dump_dir: Optional[str] = None
++
+     # PPO related
+     difficulty_loss_weight: bool = field(default=False, metadata={"help": "Use difficulty_loss_weight"})
+     length_loss_weight: bool = field(default=False, metadata={"help": "Use length_loss_weight"})
+diff --git a/roll/pipeline/rlvr/rlvr_pipeline.py b/roll/pipeline/rlvr/rlvr_pipeline.py
+index 824c415..3833964 100644
+--- a/roll/pipeline/rlvr/rlvr_pipeline.py
++++ b/roll/pipeline/rlvr/rlvr_pipeline.py
+@@ -120,6 +120,8 @@ def get_encode_function(template_name, tokenizer, data_args, tag_to_template=Non
+ class RLVRPipeline(BasePipeline):
+ 
+     def __init__(self, pipeline_config: RLVRConfig):
++        if pipeline_config.anchorcredit_enabled:
++            raise ValueError("AnchorCredit requires the VLM RLVR pipeline")
+         super().__init__(pipeline_config)
+         self.pipeline_config = pipeline_config
+         self.use_ref_model = self.pipeline_config.enable_reference and (not is_lora_training(self.pipeline_config))
+diff --git a/roll/pipeline/rlvr/rlvr_vlm_pipeline.py b/roll/pipeline/rlvr/rlvr_vlm_pipeline.py
+index a2c5ae6..5ff08bc 100644
+--- a/roll/pipeline/rlvr/rlvr_vlm_pipeline.py
++++ b/roll/pipeline/rlvr/rlvr_vlm_pipeline.py
+@@ -135,6 +135,10 @@ class FiltDataRolloutLoop(UserDefinedRolloutLoop):
+             # 3. change dtype of features in multi_modal_inputs to model dtype which uses lower bytes
+             for response in responses:
+                 response.non_tensor_batch.pop("multi_modal_data", None)
++                if context.pipeline_config.anchorcredit_enabled and not context.is_val:
++                    response.batch["anchorcredit_group_id"] = torch.full(
++                        (len(response),), context.prompt_id, dtype=torch.long, device=response.batch.device
++                    )
+             # User can call RolloutContext.abort_running_requests to abort any running generate requests (generate will return a response
+             # with finish_reason=="abort", user should distinguish this from partial rollout to avoid dead loop).
+         # assert there is no running requests outside do_generate_and_reward context.
+@@ -151,6 +155,17 @@ class FiltDataRolloutLoop(UserDefinedRolloutLoop):
+ 
+ class RLVRVLMPipeline(BasePipeline):
+     def __init__(self, pipeline_config: RLVRConfig):
++        if pipeline_config.anchorcredit_enabled:
++            from roll.pipeline.rlvr.anchorcredit_integration import configure_actor
++
++            configure_actor(pipeline_config)
++        dump_validation = bool(pipeline_config.anchorcredit_validation_dump_dir)
++        if dump_validation and (
++            not pipeline_config.validation
++            or not pipeline_config.validation.data_args
++            or pipeline_config.validation.generating_args.num_return_sequences != 1
++        ):
++            raise ValueError("Validation export requires validation data and one generated response per example")
+         super().__init__(pipeline_config)
+         self.pipeline_config = pipeline_config
+         pipeline_config.user_defined_rollout_loop_cls = f"{self.__class__.__module__}.FiltDataRolloutLoop"
+@@ -210,9 +225,14 @@ class RLVRVLMPipeline(BasePipeline):
+                 tokenizer=self.tokenizer,
+                 processor=self.processor,
+                 is_val=True,
++                preserve_sample_id=dump_validation,
+             )
+             val_data_kwargs = _data_kwargs_helper(val_data_kwargs)
+             val_dataset, val_collect_fn_kwargs = val_data_kwargs["dataset"], val_data_kwargs["collect_fn_kwargs"]
++            if dump_validation and "sample_id" in val_dataset.features:
++                extra_keys = val_collect_fn_kwargs["extra_unpadded_keys"]
++                if "sample_id" not in extra_keys:
++                    extra_keys.append("sample_id")
+             self.val_dataset = val_dataset
+             self.val_dataset = self.val_dataset.map(
+                 partial(update_dataset_domain, self.pipeline_config.tag_2_domain),
+@@ -635,13 +655,14 @@ class RLVRVLMPipeline(BasePipeline):
+                         final_response_mask = domain_batch.batch["final_response_mask"].clone()
+                         with Timer(name="compute_advantage", logger=None) as compute_advantage_timer, \
+                                 tracer.start_as_current_span("compute_advantage"):
++                            use_anchorcredit = self.pipeline_config.anchorcredit_enabled
+                             domain_batch = compute_advantage(
+                                 data=domain_batch,
+                                 gamma=self.pipeline_config.gamma,
+                                 lambd=self.pipeline_config.lambd,
+                                 adv_estimator=self.pipeline_config.adv_estimator,
+-                                advantage_clip=self.pipeline_config.advantage_clip,
+-                                whiten_advantages=self.pipeline_config.whiten_advantages,
++                                advantage_clip=None if use_anchorcredit else self.pipeline_config.advantage_clip,
++                                whiten_advantages=False if use_anchorcredit else self.pipeline_config.whiten_advantages,
+                                 whiten_rewards=self.pipeline_config.whiten_rewards,
+                                 response_mask=final_response_mask,
+                                 pipeline_config=self.pipeline_config,
+@@ -671,6 +692,13 @@ class RLVRVLMPipeline(BasePipeline):
+                     batch.reorder(indices=torch.argsort(batch.batch["prompt_id"]))
+                     batch.pop("prompt_id")
+ 
++                    if self.pipeline_config.anchorcredit_enabled:
++                        from roll.pipeline.rlvr.anchorcredit_integration import apply_anchorcredit
++
++                        batch, corr_metrics = apply_train_infer_correction_to_batch(self.pipeline_config, batch)
++                        metrics_mgr.add_metrics(corr_metrics)
++                        metrics_mgr.add_metrics(apply_anchorcredit(batch, self.actor_train, self.pipeline_config))
++
+                     metrics_mgr.add_all_metrics(
+                         global_step,
+                         batch,
+@@ -681,7 +709,7 @@ class RLVRVLMPipeline(BasePipeline):
+                     batch_grouped: Dict[str, DataProto] = batch.group_by("domain")
+                     metrics_mgr.add_domain_all_metrics(global_step, batch_grouped)
+ 
+-                    if self.pipeline_config.enable_old_logprobs_recompute:
++                    if self.pipeline_config.enable_old_logprobs_recompute and not self.pipeline_config.anchorcredit_enabled:
+                         batch, corr_metrics = apply_train_infer_correction_to_batch(self.pipeline_config, batch)
+                         metrics_mgr.add_metrics(corr_metrics)
+ 
+@@ -802,5 +830,14 @@ class RLVRVLMPipeline(BasePipeline):
+                 "val_score", {f"{group_key}/mean": group_batch.batch["scores"].detach().float().mean().item()}
+             )
+ 
+-        defer.close()
++        try:
++            if self.pipeline_config.anchorcredit_validation_dump_dir:
++                from roll.pipeline.rlvr.anchorcredit_validation import write_validation_predictions
++
++                path = write_validation_predictions(
++                    batch, self.tokenizer, self.pipeline_config.anchorcredit_validation_dump_dir, global_step
++                )
++                logger.info(f"Saved validation predictions to {path}")
++        finally:
++            defer.close()
+         return val_metrics_mgr.get_metrics()

@@ -1,0 +1,10 @@
+AnchorCredit
+
+This project builds on Alibaba ROLL (https://github.com/alibaba/ROLL),
+distributed under the Apache License, Version 2.0. The ROLL adapter targets
+the public v0.4.0 release. The masked mean, variance and whitening helpers
+match the corresponding public ROLL functions.
+
+Anchor alignment, sparse attention capture and routing are provided by the
+AnchorCredit project. The generated ROLL source bundle retains the upstream
+license and notices. See docs/extraction_provenance.json for code provenance.

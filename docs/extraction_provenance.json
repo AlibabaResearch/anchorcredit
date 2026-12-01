@@ -1,0 +1,28 @@
+{
+  "upstream": "https://github.com/alibaba/ROLL",
+  "adapter_base": {
+    "tag": "v0.4.0",
+    "commit": "581046abce143e643221f8e292895c46a3b20112"
+  },
+  "sources": [
+    {
+      "file": "src/anchorcredit/anchors.py",
+      "origin": "AnchorCredit research implementation built on ROLL"
+    },
+    {
+      "file": "src/anchorcredit/attention.py",
+      "origin": "AnchorCredit research implementation built on ROLL",
+      "changes": "Standalone sparse-row capture with support for filtering VLM language attention modules"
+    },
+    {
+      "file": "src/anchorcredit/normalization.py",
+      "origin": "ROLL masked normalization helpers",
+      "equivalent_public_file": "roll/utils/functionals.py",
+      "functions": [
+        "masked_mean",
+        "masked_var",
+        "masked_whiten"
+      ]
+    }
+  ]
+}

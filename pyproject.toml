@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anchorcredit"
+version = "0.1.0"
+description = "Output-anchored credit assignment for multi-reward RL"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "numpy>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+attention = ["transformers==5.2.0"]
+data = ["pandas>=2", "pyarrow>=14", "Pillow>=10", "huggingface_hub>=0.26"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
