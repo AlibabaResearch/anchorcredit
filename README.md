@@ -1,8 +1,31 @@
-# AnchorCredit
+# AnchorCredit: Output-Anchored Credit Assignment for Structured Generation with Multiple Verifiable Rewards
 
-AnchorCredit assigns credit from multiple verifiable rewards to individual output tokens. It anchors each reward component at the corresponding JSON answer values and routes credit to the reasoning sentences most strongly associated with those values.
+[Paper](https://arxiv.org/abs/2611.30881) · [PDF](https://arxiv.org/pdf/2611.30881) · [Run the examples](#prepare-data-and-run-the-examples) · [Citation](#citation)
 
-This repository provides the numerical package, a pinned public ROLL adapter, ProductAttr training recipes and offline evaluators. Obtain ProductAttr and ProductAttr-FiveTask through their separate dataset release and consult its license for data usage.
+Gen Li, Pengyang Xie, Xiao Xiao, Chuanzhi Tong, Ziyang Ji, Zhigang Xu, Huiwen Bai, Zihao Xing, Yanxiang Zhou, Yifei Yuan, and Xiaoqing Wang
+
+## Overview
+
+In structured generation, different parts of an answer can be scored independently. A single response-level advantage may penalize the reasoning behind a correct answer field when other fields are wrong. In the example below, the model correctly predicts that a ceramic mug does not fold, while its weight and dimension predictions receive negative feedback.
+
+![A ceramic-mug prediction illustrating how a shared GRPO advantage penalizes correct foldability reasoning, while AnchorCredit preserves its positive credit.](docs/images/credit-misassignment.png)
+
+AnchorCredit uses the generated tokens for each answer field as anchors. Attention from those anchors to earlier reasoning sentences estimates which reward components are relevant to each sentence. The method gates those associations, handles conflicting signs, and assigns token-level advantages for the policy update.
+
+![AnchorCredit method showing output-anchor attention, sentence-to-component association scores, candidate gating, and signed credit assignment.](docs/images/anchorcredit-method.png)
+
+This repository includes the numerical implementation, a patch for public ROLL v0.4.0, ProductAttr training examples, and offline evaluators. The ProductAttr and ProductAttr-FiveTask datasets are planned for separate release. The synthetic smoke recipe runs without either dataset.
+
+## Results from the paper
+
+Selected Qwen3.5-4B results from Section 5 of the paper. Values are percentages, averaged over three decoding seeds for one fixed checkpoint per method.
+
+| Method | ProductAttr weight RMAE ↓ | ProductAttr dimensions RMAE ↓ | ProductAttr foldability F1 ↑ | Nutrition5k average RMAE ↓ |
+| :--- | ---: | ---: | ---: | ---: |
+| GRPO | 30.86 | 22.48 | 89.55 | 35.02 |
+| GRPO + AnchorCredit | **25.12** | **19.68** | **91.31** | **33.05** |
+
+The examples below use Qwen2.5-VL-3B to demonstrate the public ROLL integration. See the [paper](https://arxiv.org/abs/2611.30881) for training settings, full baselines, and independent training-seed results.
 
 ## Check the numerical core
 
@@ -41,6 +64,22 @@ python -m anchorcredit.evaluation.nutrition5k --help
 
 The Nutrition5k evaluator scores saved predictions by dish ID on the Macro-3 task. ProductAttr and Nutrition5k use distinct parse and scoring rules.
 
+## Citation
+
+If you use AnchorCredit in your work, please cite the paper.
+
+```bibtex
+@misc{li2026anchorcredit,
+  title         = {AnchorCredit: Output-Anchored Credit Assignment for Structured Generation with Multiple Verifiable Rewards},
+  author        = {Li, Gen and Xie, Pengyang and Xiao, Xiao and Tong, Chuanzhi and Ji, Ziyang and Xu, Zhigang and Bai, Huiwen and Xing, Zihao and Zhou, Yanxiang and Yuan, Yifei and Wang, Xiaoqing},
+  year          = {2026},
+  eprint        = {2611.30881},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/abs/2611.30881}
+}
+```
+
 ## License
 
-[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [code provenance](docs/extraction_provenance.json) for attribution.
+Code is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [code provenance](docs/extraction_provenance.json) for attribution. The images above are Figures 1 and 2 of the [AnchorCredit paper](https://arxiv.org/abs/2611.30881v1), reproduced under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

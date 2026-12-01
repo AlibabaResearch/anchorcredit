@@ -1,0 +1,57 @@
+cff-version: 1.2.0
+message: If you use AnchorCredit, please cite the accompanying paper.
+title: AnchorCredit
+type: software
+repository-code: https://github.com/AlibabaResearch/anchorcredit
+authors:
+  - given-names: Gen
+    family-names: Li
+  - given-names: Pengyang
+    family-names: Xie
+  - given-names: Xiao
+    family-names: Xiao
+  - given-names: Chuanzhi
+    family-names: Tong
+  - given-names: Ziyang
+    family-names: Ji
+  - given-names: Zhigang
+    family-names: Xu
+  - given-names: Huiwen
+    family-names: Bai
+  - given-names: Zihao
+    family-names: Xing
+  - given-names: Yanxiang
+    family-names: Zhou
+  - given-names: Yifei
+    family-names: Yuan
+  - given-names: Xiaoqing
+    family-names: Wang
+preferred-citation:
+  type: article
+  title: 'AnchorCredit: Output-Anchored Credit Assignment for Structured Generation with Multiple Verifiable Rewards'
+  year: 2026
+  journal: arXiv
+  url: https://arxiv.org/abs/2611.30881
+  authors:
+    - given-names: Gen
+      family-names: Li
+    - given-names: Pengyang
+      family-names: Xie
+    - given-names: Xiao
+      family-names: Xiao
+    - given-names: Chuanzhi
+      family-names: Tong
+    - given-names: Ziyang
+      family-names: Ji
+    - given-names: Zhigang
+      family-names: Xu
+    - given-names: Huiwen
+      family-names: Bai
+    - given-names: Zihao
+      family-names: Xing
+    - given-names: Yanxiang
+      family-names: Zhou
+    - given-names: Yifei
+      family-names: Yuan
+    - given-names: Xiaoqing
+      family-names: Wang
